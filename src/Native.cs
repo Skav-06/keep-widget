@@ -4,9 +4,14 @@ namespace KeepWidget;
 
 static partial class Native
 {
-    public const int WM_WINDOWPOSCHANGING = 0x0046, WM_NCHITTEST = 0x0084, WM_NCRBUTTONUP = 0x00A5, WM_HOTKEY = 0x0312;
-    public const int CS_DROPSHADOW = 0x00020000, WS_EX_TOOLWINDOW = 0x80;
+    public const int WM_WINDOWPOSCHANGING = 0x0046, WM_NCHITTEST = 0x0084, WM_NCRBUTTONUP = 0x00A5, WM_SIZING = 0x0214,
+        WM_MOVING = 0x0216, WM_HOTKEY = 0x0312;
+    public const int CS_DROPSHADOW = 0x00020000, WS_EX_TOOLWINDOW = 0x80, WS_EX_APPWINDOW = 0x00040000;
+    public const int WMSZ_LEFT = 1, WMSZ_RIGHT = 2, WMSZ_TOP = 3, WMSZ_TOPLEFT = 4, WMSZ_TOPRIGHT = 5, WMSZ_BOTTOM = 6,
+        WMSZ_BOTTOMLEFT = 7, WMSZ_BOTTOMRIGHT = 8;
     const int WS_MINIMIZEBOX = 0x00020000, WS_EX_TOPMOST = 0x8, GWL_STYLE = -16, GWL_EXSTYLE = -20;
+    const int VK_LBUTTON = 0x01, VK_RBUTTON = 0x02;
+    const uint GA_ROOT = 2;
     public const int HTCLIENT = 1, HTCAPTION = 2, HTLEFT = 10, HTRIGHT = 11, HTTOP = 12, HTTOPLEFT = 13,
         HTTOPRIGHT = 14, HTBOTTOM = 15, HTBOTTOMLEFT = 16, HTBOTTOMRIGHT = 17;
     public const uint SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2, SWP_NOZORDER = 0x4, SWP_NOACTIVATE = 0x10;
@@ -22,6 +27,12 @@ static partial class Native
         public int x, y, cx, cy;
         public uint flags;
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct POINT { public int X, Y; }
 
     public delegate void WinEventProc(IntPtr hook, uint eventType, IntPtr hWnd, int obj, int child, uint thread, uint time);
 
@@ -84,6 +95,19 @@ static partial class Native
     [LibraryImport("dwmapi.dll")]
     private static partial int DwmGetWindowAttribute(IntPtr hWnd, int attribute, out int value, int size);
 
+    [LibraryImport("user32.dll")]
+    private static partial short GetAsyncKeyState(int key);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetCursorPos(out POINT point);
+
+    [LibraryImport("user32.dll")]
+    private static partial IntPtr WindowFromPoint(POINT point);
+
+    [LibraryImport("user32.dll")]
+    private static partial IntPtr GetAncestor(IntPtr hWnd, uint flags);
+
     public static string ClassName(IntPtr hWnd)
     {
         var name = new char[128];
@@ -132,9 +156,31 @@ static partial class Native
         // Go above other widgets already sitting there, or overlapping widgets would swap places on every call.
         while (above != 0 && above != hWnd && IsOwn(above)) above = GetWindow(above, GW_HWNDPREV);
         if (above == 0) Reorder(hWnd, HWND_BOTTOM);
-        else if (above == hWnd || (GetWindowLongPtr(above, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) Reorder(hWnd, HWND_NOTOPMOST);
+        else if (above == hWnd || IsTopmost(above)) Reorder(hWnd, HWND_NOTOPMOST);
         else Reorder(hWnd, above);
     }
+
+    public static bool IsTopmost(IntPtr hWnd) => (GetWindowLongPtr(hWnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+
+    /// <summary>
+    /// True when a window sits on the desktop: the desktop window is somewhere below it, with no app in between.
+    /// Things Windows moves on its own can break either half, so widgets check this regularly.
+    /// </summary>
+    public static bool IsOnDesktop(IntPtr hWnd)
+    {
+        var desktop = FindWindow("Progman", null);
+        if (desktop == 0) return true;
+        for (var h = GetWindow(hWnd, GW_HWNDNEXT); h != 0; h = GetWindow(h, GW_HWNDNEXT))
+        {
+            if (h == desktop) return true;
+            if (IsOpenApp(h)) return false;
+        }
+        return false;
+    }
+
+    public static bool IsMouseDown() => ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000) != 0;
+
+    public static IntPtr WindowUnderCursor() => GetCursorPos(out var p) ? GetAncestor(WindowFromPoint(p), GA_ROOT) : 0;
 
     static bool IsOwn(IntPtr hWnd)
     {

@@ -32,6 +32,7 @@ sealed class WidgetApp : ApplicationContext
     readonly Native.WinEventProc _windowEvents; // the hooks call back through this, so it has to stay referenced
     readonly IntPtr _foregroundHook, _minimizeHook;
     readonly System.Windows.Forms.Timer _desktopTimer = new() { Interval = 100 };
+    readonly System.Windows.Forms.Timer _levelTimer = new() { Interval = 1000 };
     Task<CoreWebView2Environment?>? _webEnvironment;
     IntPtr _lastApp = Native.GetForegroundWindow();
     int _desktopChecks;
@@ -55,16 +56,32 @@ sealed class WidgetApp : ApplicationContext
         _minimizeHook = Native.SetWinEventHook(Native.EVENT_SYSTEM_MINIMIZESTART, Native.EVENT_SYSTEM_MINIMIZEEND,
             0, _windowEvents, 0, 0, Native.WINEVENT_OUTOFCONTEXT);
         _desktopTimer.Tick += (_, _) => FollowDesktop();
+        // Windows sometimes moves things around a widget without any event to say so, so check once a second.
+        _levelTimer.Tick += (_, _) =>
+        {
+            foreach (var widget in _widgets) widget.KeepLevel();
+        };
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
 
         if (_settings.Widgets.Count == 0) _settings.Widgets.Add(new WidgetState());
         foreach (var state in _settings.Widgets) Open(state);
         _desktopTimer.Start(); // Show Desktop may already be on
+        _levelTimer.Start();
     }
 
     public void Post(Action action) => _ui.Post(_ => action(), null);
 
     public void Save() => _settings.Save();
+
+    public bool SnapToGrid
+    {
+        get => _settings.SnapToGrid;
+        set
+        {
+            _settings.SnapToGrid = value;
+            Save();
+        }
+    }
 
     // A page left open through a long sleep can go stale without showing it, so start it afresh on wake.
     void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
@@ -106,17 +123,18 @@ sealed class WidgetApp : ApplicationContext
     public void AddWidget(WidgetForm? beside = null)
     {
         var state = new WidgetState();
-        if ((beside ?? _widgets.LastOrDefault()) is { } widget) state.Window = NextTo(widget.Bounds);
+        if ((beside ?? _widgets.LastOrDefault()) is { } widget)
+            state.Window = NextTo(widget.Bounds, SnapToGrid ? widget.GridCell : 16); // one grid cell apart keeps it on the grid
         _settings.Widgets.Add(state);
         Open(state);
         Save();
     }
 
     // The nearest free spot in the same row, otherwise stepped down so a new note can't hide behind an old one.
-    int[] NextTo(Rectangle b)
+    int[] NextTo(Rectangle b, int gap)
     {
         var area = Screen.FromRectangle(b).WorkingArea;
-        int stride = b.Width + 16;
+        int stride = b.Width + gap;
         for (int step = 1; step * stride < area.Width; step++)
         {
             foreach (int x in new[] { b.Left - step * stride, b.Left + step * stride })
@@ -161,6 +179,8 @@ sealed class WidgetApp : ApplicationContext
         foreach (var widget in _widgets) widget.CallForward();
         ApplyLevels();
         if (_widgets.Count > 0) Native.SetForegroundWindow(_widgets[^1].Handle);
+        _desktopChecks = 0;
+        _desktopTimer.Start(); // watches for a click outside the widgets
     }
 
     /// <summary>What launching the app again does: always show, never hide.</summary>
@@ -202,6 +222,15 @@ sealed class WidgetApp : ApplicationContext
     // the desktop check can't see, like borderless games with no minimize box.
     void FollowDesktop()
     {
+        // A click outside the widgets ends a peek. Focus changing usually says so first, but not when the widgets
+        // never got the focus, and then they'd stay over the app the user clicked back into.
+        if (Peeking && Native.IsMouseDown() && Native.WindowUnderCursor() is var under && under != 0
+            && !IsOurs(under) && !ShellClasses.Contains(Native.ClassName(under)))
+        {
+            Peeking = false;
+            ApplyLevels();
+        }
+
         bool appInFront = Native.GetForegroundWindow() == _lastApp && !Native.IsIconic(_lastApp);
         bool lifted = !appInFront && Native.IsDesktopLifted();
         if (lifted != DesktopShown)
@@ -209,8 +238,8 @@ sealed class WidgetApp : ApplicationContext
             DesktopShown = lifted;
             ApplyLevels();
         }
-        // Keeps watching for as long as Show Desktop lasts: an app can appear in front without any event to say so.
-        if (++_desktopChecks < 20 || DesktopShown) return;
+        // Keeps watching for as long as Show Desktop or a peek lasts: an app can appear in front without any event.
+        if (++_desktopChecks < 20 || DesktopShown || Peeking) return;
         _desktopTimer.Stop();
         ApplyLevels(); // windows have settled, and the desktop may have sunk away from under a widget
     }
@@ -268,6 +297,7 @@ sealed class WidgetApp : ApplicationContext
             Native.UnhookWinEvent(_minimizeHook);
             _hotkey.Dispose();
             _desktopTimer.Dispose();
+            _levelTimer.Dispose();
             _tray.Dispose();
             _boldMenuFont.Dispose();
         }

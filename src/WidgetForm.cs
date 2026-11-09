@@ -10,7 +10,7 @@ namespace KeepWidget;
 sealed class WidgetForm : Form
 {
     const string Home = "https://keep.google.com/";
-    const int Grip = 6, BarHeight = 40, ButtonSize = 28;
+    const int Grip = 6, BarHeight = 40, ButtonSize = 28, GridSize = 20;
 
     static readonly Color DarkNote = Color.FromArgb(32, 33, 36), LightText = Color.FromArgb(232, 234, 237); // Keep's dark theme
     static readonly string Script = LoadScript();
@@ -33,7 +33,6 @@ sealed class WidgetForm : Form
 
         Text = "KeepWidget";
         FormBorderStyle = FormBorderStyle.None;
-        ShowInTaskbar = false;
         MaximizeBox = MinimizeBox = false;
         DoubleBuffered = true;
         BackColor = DarkNote;
@@ -72,7 +71,13 @@ sealed class WidgetForm : Form
 
     int Px(int value) => value * DeviceDpi / 96;
 
+    public int GridCell => Px(GridSize);
+
     bool NeedsAttention => _signingIn || State.Note == null;
+
+    bool OverApps => !_tucked && (State.OnTop || NeedsAttention || _app.Peeking);
+
+    bool Front => OverApps || _app.DesktopShown;
 
     string Heading => _signingIn ? "Sign in to Google Keep"
         : State.Note == null ? "Click a note to put it here"
@@ -238,8 +243,10 @@ sealed class WidgetForm : Form
             ApplyLevel();
         });
         var autostart = new ToolStripMenuItem("Start with Windows", null, (_, _) => Autostart.Enabled = !Autostart.Enabled);
+        var snap = new ToolStripMenuItem("Snap to grid", null, (_, _) => _app.SnapToGrid = !_app.SnapToGrid);
         _menu.Items.Add("Change note", null, (_, _) => ChangeNote());
         _menu.Items.Add(onTop);
+        _menu.Items.Add(snap);
         _menu.Items.Add("Open in Google Keep", null, (_, _) => OpenExternal(Target));
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add("Add another note", null, (_, _) => _app.AddWidget(this));
@@ -250,6 +257,7 @@ sealed class WidgetForm : Form
         _menu.Opening += (_, _) =>
         {
             onTop.Checked = State.OnTop;
+            snap.Checked = _app.SnapToGrid;
             autostart.Checked = Autostart.Enabled;
         };
         Menus.MakeDark(_menu);
@@ -296,14 +304,50 @@ sealed class WidgetForm : Form
     public void ApplyLevel()
     {
         if (!IsHandleCreated) return;
-        bool overApps = !_tucked && (State.OnTop || NeedsAttention || _app.Peeking);
-        bool front = overApps || _app.DesktopShown;
+        bool front = Front;
         _zLocked = false;
         if (front) Native.Reorder(Handle, Native.HWND_TOPMOST);
         else Native.SendToDesktop(Handle);
         _zLocked = !front;
-        _minimizeButton.Visible = overApps; // down on the desktop there's nothing to minimize out of the way of
+        _minimizeButton.Visible = OverApps; // down on the desktop there's nothing to minimize out of the way of
         Invalidate();
+    }
+
+    /// <summary>Puts the widget back if Windows moved things around it: the desktop over it, or an app under it.</summary>
+    public void KeepLevel()
+    {
+        if (!IsHandleCreated) return;
+        bool placed = Front ? Native.IsTopmost(Handle) : Native.IsOnDesktop(Handle);
+        if (!placed) ApplyLevel();
+    }
+
+    // Edges land on a grid that starts at the corner of the screen's work area, so widgets line up and the gaps
+    // between them come out even. Moving snaps the corner; resizing snaps whichever edges are being dragged.
+    void SnapToGrid(IntPtr proposed, int sizingEdge)
+    {
+        var r = Marshal.PtrToStructure<Native.RECT>(proposed);
+        var area = Screen.FromRectangle(Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom)).WorkingArea;
+        int cell = GridCell;
+        int X(int x) => area.Left + (int)Math.Round((x - area.Left) / (double)cell) * cell;
+        int Y(int y) => area.Top + (int)Math.Round((y - area.Top) / (double)cell) * cell;
+
+        if (sizingEdge == 0)
+        {
+            int dx = X(r.Left) - r.Left, dy = Y(r.Top) - r.Top;
+            r.Left += dx; r.Right += dx; r.Top += dy; r.Bottom += dy;
+        }
+        else
+        {
+            if (sizingEdge is Native.WMSZ_LEFT or Native.WMSZ_TOPLEFT or Native.WMSZ_BOTTOMLEFT)
+                r.Left = Math.Min(X(r.Left), r.Right - MinimumSize.Width);
+            if (sizingEdge is Native.WMSZ_RIGHT or Native.WMSZ_TOPRIGHT or Native.WMSZ_BOTTOMRIGHT)
+                r.Right = Math.Max(X(r.Right), r.Left + MinimumSize.Width);
+            if (sizingEdge is Native.WMSZ_TOP or Native.WMSZ_TOPLEFT or Native.WMSZ_TOPRIGHT)
+                r.Top = Math.Min(Y(r.Top), r.Bottom - MinimumSize.Height);
+            if (sizingEdge is Native.WMSZ_BOTTOM or Native.WMSZ_BOTTOMLEFT or Native.WMSZ_BOTTOMRIGHT)
+                r.Bottom = Math.Max(Y(r.Bottom), r.Top + MinimumSize.Height);
+        }
+        Marshal.StructureToPtr(r, proposed, false);
     }
 
     void LayoutChrome()
@@ -343,7 +387,10 @@ sealed class WidgetForm : Form
         {
             var cp = base.CreateParams;
             cp.ClassStyle |= Native.CS_DROPSHADOW;
-            cp.ExStyle |= Native.WS_EX_TOOLWINDOW; // no taskbar button, no Alt+Tab entry
+            // No taskbar button and no Alt+Tab entry, done with the style alone. Hiding a form from the taskbar the
+            // WinForms way gives it a hidden owner window, and Windows moves owned windows along with their owner,
+            // which dragged widgets over apps and left them stranded under the desktop.
+            cp.ExStyle = (cp.ExStyle | Native.WS_EX_TOOLWINDOW) & ~Native.WS_EX_APPWINDOW;
             return cp;
         }
     }
@@ -370,6 +417,9 @@ sealed class WidgetForm : Form
             case Native.WM_NCRBUTTONUP:
                 _menu.Show(Cursor.Position);
                 return;
+            case Native.WM_MOVING or Native.WM_SIZING when _app.SnapToGrid:
+                SnapToGrid(m.LParam, m.Msg == Native.WM_SIZING ? (int)m.WParam : 0);
+                break;
             case Native.WM_WINDOWPOSCHANGING when _zLocked:
                 // Clicking a window raises it, and a desktop widget has to stay down with the wallpaper.
                 var pos = Marshal.PtrToStructure<Native.WINDOWPOS>(m.LParam);

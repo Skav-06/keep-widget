@@ -23,6 +23,7 @@ sealed class Settings
     static string FilePath => Path.Combine(DataDir, "settings.json");
 
     public List<WidgetState> Widgets { get; set; } = new();
+    public bool SnapToGrid { get; set; } = true;
 
     public static Settings Load()
     {

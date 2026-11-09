@@ -7,8 +7,11 @@ ticking, typing and syncing are all Keep's own.
 
 ## Install
 
-`Downloads\Installers\KeepWidget-Setup.exe` installs to `%LOCALAPPDATA%\Programs\KeepWidget`, adds shortcuts and the
-logon entry, and appears in Apps for uninstalling. It's made by `Downloads\BlackoutTray\native\build.ps1`.
+`Downloads\Misc\Installers\KeepWidget-Setup.exe` installs to `%LOCALAPPDATA%\Programs\KeepWidget`, adds shortcuts and
+the logon entry, and appears in Apps for uninstalling. Running it again over an installed copy closes that copy, swaps
+the app and starts it again; settings and sign-in stay. It's made by `Downloads\Misc\BlackoutTray\native\build.ps1`
+(needs zig), or for an update, `tools\update-installer.ps1` swaps a new `dist\KeepWidget.exe` into the previous
+installer without a compiler.
 
 ## Run
 
@@ -17,7 +20,8 @@ Sign-in, notes and positions persist in `%LOCALAPPDATA%\KeepWidget`.
 
 ## Use
 
-- Drag a widget by its top bar. Resize it from any edge or corner. Both are remembered.
+- Drag a widget by its top bar. Resize it from any edge or corner. Both are remembered, and both snap to a 20 px grid
+  that starts at the corner of the screen, so widgets line up and the gaps between them come out even.
 - Tick, edit and add items right in the widget. Changes sync both ways, usually within a couple of seconds.
 - **Ctrl+Alt+K** brings all widgets in front of your apps until you click back into an app. Press it again to send them back.
 - A minimize button (`-`) appears on the top bar whenever a widget is in front of your apps: brought forward, set to
@@ -35,6 +39,7 @@ The `...` button or a right-click on the top bar:
 | --- | --- |
 | Change note | Puts a different note in this widget. |
 | Keep on top | This widget stays above your apps. |
+| Snap to grid | On by default, for all widgets. Off places them freely. |
 | Open in Google Keep | Opens the note in your browser, for reminders, colours, labels and sharing. |
 | Add another note | A new widget for another note. |
 | Remove from desktop | Takes the widget away. The note itself isn't touched. |
@@ -48,6 +53,11 @@ Left-click it to bring the widgets forward.
 
 - `WidgetForm` is a frameless tool window held directly above the desktop window, with z-order changes blocked in
   `WM_WINDOWPOSCHANGING` so clicking it doesn't raise it.
+- It has no owner window. WinForms gives a form hidden from the taskbar a hidden owner, and Windows moves owned windows
+  together with their owner, which dragged widgets over apps and left one stranded under the desktop after Show Desktop.
+  The tool-window style alone keeps it off the taskbar and Alt+Tab.
+- Once a second each widget checks it's still where it belongs (`Native.IsOnDesktop`, or topmost when it should be in
+  front) and puts itself back, because some of what Windows moves around it comes with no event.
 - Show Desktop lifts the desktop window into the topmost band, which hides anything beneath it. `WidgetApp` watches
   foreground and minimize events and `Native.IsDesktopLifted` checks that the desktop is up with no app in front of it.
   If so, widgets go topmost until an app comes back.
@@ -83,4 +93,6 @@ Needs the .NET 8 SDK.
 ```
 
 `KeepWidget.exe --quit` closes a running copy cleanly; the build does this itself.
+Building with `-p:DefineConstants=TESTBUILD` makes a test copy with its own lock and its data in `%TEMP%\KeepWidgetTest`,
+so it runs beside the real widgets without touching them.
 `tools\make-icon.ps1` regenerates `src\app.ico`.
